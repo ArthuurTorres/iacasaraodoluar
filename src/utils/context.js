@@ -636,9 +636,10 @@ function extractGuestsFromText(text) {
     result.children = childCount;
     result.adults = 2;
   } else if (hasCouple && !childrenExplicit && !hasChildrenMention) {
-    // Casal sem filhos/crianças mencionados → 2 adultos e 0 crianças (evita perguntar novamente se há crianças)
+    // Casal sem filhos/crianças mencionados → 2 adultos e 0 crianças (limpa childrenAges anterior se o cliente mudou o grupo)
     result.adults = 2;
     result.children = 0;
+    result.childrenAges = [];
   } else if (hasCouple && !childrenExplicit) {
     result.adults = 2;
   }
@@ -676,10 +677,19 @@ function extractGuestsFromText(text) {
     }
   }
 
-  // Crianças (PT e ES)
+  // Crianças (PT e ES) e adolescentes (12-17 anos pagam mesma tarifa over10 que adulto adicional)
   const lastChild = [...text.matchAll(/(\d+)\s*(?:crian[cç]as?|kids?|ni[nñ][oa]s?|hijos?|chicos?)/gi)].pop();
   if (lastChild && lastChild[1]) {
     result.children = parseInt(lastChild[1], 10);
+  }
+  const teenMatches = [...text.matchAll(/(\d+)\s*adolescentes?/gi)];
+  const explicitTeenCount = teenMatches.length > 0 ? parseInt(teenMatches[teenMatches.length - 1][1], 10) : 0;
+  if (explicitTeenCount > 0 && !/(?:sendo|incluindo|dentre|dos\s+quais)/i.test(text)) {
+    result.adults = (result.adults || 0) + explicitTeenCount;
+    if (result.children === undefined) {
+      result.children = 0;
+      result.childrenAges = [];
+    }
   }
 
   // Idades das crianças: extrai números próximos a 'ano(s)', incluindo padrões como '5 e 8 anos'
@@ -704,6 +714,10 @@ function extractGuestsFromText(text) {
   if (teenAlreadyCountedAsAdult) {
     result.children = 0;
     result.childrenAges = [];
+  } else if (explicitTeenCount > 0 && ages.length > 0) {
+    // Adolescentes já foram contabilizados em adults: mantém em childrenAges apenas as idades das crianças (< 12)
+    const kidAges = ages.filter(a => a < 12);
+    result.childrenAges = result.children > 0 ? kidAges : [];
   } else if (ages.length > 0) {
     result.childrenAges = ages;
   }

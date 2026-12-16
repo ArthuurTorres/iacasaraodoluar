@@ -34,6 +34,7 @@ const UNIT_TESTS = [
   'scripts/test-quote-followup-track.js',
   'scripts/test-reports-fixes.js',
   'scripts/test-audit-dec07-fixes.js',
+  'scripts/test-audit-dec16-incidents.js',
 ];
 
 let passed = 0;

@@ -76,6 +76,7 @@ function getPricingConfig() {
           includesBreakfast: Boolean(parsed?.policies?.includesBreakfast),
           breakfastNote: String(parsed?.policies?.breakfastNote ?? def.policies.breakfastNote).trim().slice(0, 140),
           depositPercent: Math.max(0, Math.min(100, parseInt(parsed?.policies?.depositPercent ?? def.policies.depositPercent, 10) || 0)),
+          petFee: Math.max(0, Number(parsed?.policies?.petFee ?? def.policies.petFee)),
           paymentNote: String(parsed?.policies?.paymentNote ?? def.policies.paymentNote).trim().slice(0, 300),
           extraNotes: String(parsed?.policies?.extraNotes ?? '').trim().slice(0, 1500),
         },
@@ -129,6 +130,7 @@ function savePricingConfig(input = {}) {
     includesBreakfast,
     breakfastNote: String(rawPol.breakfastNote ?? (includesBreakfast ? 'Inclui café da manhã.' : 'Não inclui café da manhã — mas temos uma padaria a apenas 300 metros da pousada, bem pertinho para ir a pé!')).trim().slice(0, 140),
     depositPercent: Math.max(0, Math.min(100, parseInt(rawPol.depositPercent ?? 50, 10) || 0)),
+    petFee: Math.max(0, Number(rawPol.petFee ?? cur.policies?.petFee ?? DEFAULT_POLICIES.petFee)),
     paymentNote: String(rawPol.paymentNote ?? '').trim().slice(0, 300),
     extraNotes: String(rawPol.extraNotes ?? '').trim().slice(0, 1500),
   };
@@ -349,7 +351,14 @@ function formatQuote(quote, { roomName, roomCapacity, checkIn, checkOut, adults,
   const pol = cfg.policies;
   const guests = [`${adults} ${adults === 1 ? 'adulto' : 'adultos'}`];
   if (childrenAges && childrenAges.length) {
-    guests.push(`${childrenAges.length} ${childrenAges.length === 1 ? 'criança' : 'crianças'} (${childrenAges.join(' e ')} anos)`);
+    const teens = childrenAges.filter((a) => Number(a) >= 12);
+    const kids = childrenAges.filter((a) => Number(a) < 12);
+    if (teens.length) {
+      guests.push(`${teens.length} ${teens.length === 1 ? 'adolescente' : 'adolescentes'} (${teens.join(' e ')} anos)`);
+    }
+    if (kids.length) {
+      guests.push(`${kids.length} ${kids.length === 1 ? 'criança' : 'crianças'} (${kids.join(' e ')} anos)`);
+    }
   }
   const roomLine = roomName ? `✨ Suíte: ${roomName}${roomCapacity ? ` (até ${roomCapacity} pessoas)` : ''}` : '';
   const nightsLabel = `${quote.nights} ${quote.nights === 1 ? 'noite' : 'noites'}`;

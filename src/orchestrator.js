@@ -38,6 +38,8 @@ const EXCURSION_OR_EVENT_PATTERN = /\b(?:excurs[aã]o|excurs[oõ]es|fretamento|f
 const OFF_TOPIC_NON_RESERVATION_PATTERN = /\b(?:fornecedor|fornecimento|curr[ií]culo|vaga\s+de\s+emprego|trabalhar\s+(?:com\s+voc[eê]s|na\s+pousada|a[ií])|entregar?\s+(?:mercadoria|pedido|encomenda)|nota\s+fiscal|boleto\s+(?:de\s+)?(?:fornecedor|cobran[cç]a)|parceria|divulga[cç][aã]o|influenciador|influencer|permuta|achados\s+e\s+perdidos|esqueci\s+(?:um|uma|meu|minha)|manuten[cç][aã]o|conserto|or[cç]amento\s+de\s+(?:servi[cç]o|obra|reforma)|vender\s+(?:produto|servi[cç]o)|representante\s+comercial)\b/i;
 
 const POUSADA_LOCAL_PHOTOS_URL = 'https://wa.me/p/25855416837480380/5522992659153';
+const POUSADA_INSTAGRAM_URL = 'https://www.instagram.com/casaraodoluarcf';
+const INSTAGRAM_REQUEST_PATTERN = /\b(?:instagram|insta|ig)\b|(?:redes?\s+sociais?|rede\s+social|perfil\s+no\s+insta)/i;
 
 // Resposta da IA que encerra o atendimento passando a conversa para o especialista
 const HANDOFF_SENT_PATTERN = /(?:estou|vou)\s+encaminhando|encaminhando\s+(?:agora|sua reserva|seu atendimento|para)|transferindo\s+(?:voc[eê]|sua conversa)|(?:especialista|atendente|equipe)\s+(?:vai|ir[aá])\s+(?:te\s+)?(?:confirmar|entrar em contato)/i;
@@ -1396,6 +1398,34 @@ async function executeLlmTool(name, args, ctx) {
         };
       }
 
+      // Bloqueia handoff prematuro de fechamento quando o cliente NÃO aprovou a proposta (ex.: mandou "16 é PCD"
+      // ou "Para mostrar para o meu noivo" antes/depois da cotação sem confirmar interesse em fechar).
+      if (!isNonBookingHandoff && curState && curState.quotePresented) {
+        const histForGuard = getHistory(phoneNumber);
+        const lastUserForGuard = [...histForGuard].reverse().find(m => m.role === 'user');
+        const lastUserTxt = String(lastUserForGuard ? lastUserForGuard.content : '').trim();
+        const userExplicitlyApproved = !!(
+          lastUserTxt && (
+            (EXPLICIT_RESERVE_PATTERN.test(lastUserTxt) && !RESERVE_NEGATION_PATTERN.test(lastUserTxt)) ||
+            (QUOTE_APPROVAL_PATTERN.test(lastUserTxt) && !POLITE_OR_THINKING_PATTERN.test(lastUserTxt)) ||
+            CONFIRMATION_PATTERN.test(lastUserTxt) ||
+            REQUEST_HUMAN_PATTERN.test(lastUserTxt) ||
+            /(?:parcela(?:m|r|mento|do)?|quantas\s+vezes|em\s+\d+\s*x\b|cart[aã]o\s+de\s+cr[eé]dito|chave\s+pix|mandar\s+o\s+pix|pagar\s+o\s+sinal)/i.test(lastUserTxt)
+          )
+        );
+        const lastQuoteTs = curState.lastQuote && curState.lastQuote.timestamp ? new Date(curState.lastQuote.timestamp).getTime() : 0;
+        const lastUserTs = lastUserForGuard && lastUserForGuard.timestamp ? new Date(lastUserForGuard.timestamp).getTime() : 0;
+        const userMsgSentBeforeQuote = !!(lastQuoteTs && lastUserTs && lastUserTs <= lastQuoteTs + 1500);
+        if (!userExplicitlyApproved || userMsgSentBeforeQuote) {
+          logWarn('[orchestrator] Blocked premature booking handoff without explicit client approval', { phoneNumber, reason, lastUserTxt: lastUserTxt.slice(0, 80), userExplicitlyApproved, userMsgSentBeforeQuote });
+          return {
+            ok: false,
+            handedOff: false,
+            error: 'O cliente ainda NÃO aprovou nem confirmou a reserva (enviou apenas um detalhe adicional, observação ou dúvida). NÃO encaminhe ainda nem envie resumo de fechamento — acolha a observação com cordialidade e pergunte com gentileza o que achou da proposta.',
+          };
+        }
+      }
+
       let summary = null;
       if (curState && curState.checkIn && curState.checkOut) {
         summary = buildHandoffSummary({ phoneNumber, pushName, history: getHistory(phoneNumber), checkIn: curState.checkIn, checkOut: curState.checkOut });
@@ -1429,6 +1459,32 @@ async function executeLlmTool(name, args, ctx) {
   }
 }
 
+function isTransientHttpError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  if (['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) return true;
+  const status = error.response ? Number(error.response.status) : 0;
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+async function axiosPostWithRetry(url, body, config, maxRetries = 1) {
+  let lastError;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await axios.post(url, body, config);
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxRetries && isTransientHttpError(err)) {
+        logWarn(`[orchestrator] Transient LLM HTTP error (${err.response ? `HTTP ${err.response.status}` : err.code || err.message}), retrying once...`);
+        await new Promise((r) => setTimeout(r, process.env.HUMAN_DELAY_MS === '0' ? 10 : 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
 async function callLLMWithTools(messages, ctx) {
   const toolsEnabled = process.env.ENABLE_LLM_TOOLS !== 'false';
   const apiKey = process.env.LLM_API_KEY;
@@ -1457,7 +1513,7 @@ async function callLLMWithTools(messages, ctx) {
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
     for (let round = 0; round < 3; round++) {
-      const response = await axios.post(
+      const response = await axiosPostWithRetry(
         `${baseUrl}/chat/completions`,
         {
           model,
@@ -1520,7 +1576,7 @@ async function callLLMWithTools(messages, ctx) {
     }
 
     // Última rodada sem tools para fechar a resposta em texto natural
-    const finalResp = await axios.post(
+    const finalResp = await axiosPostWithRetry(
       `${baseUrl}/chat/completions`,
       { model, messages: convo, max_tokens: maxTokens, temperature },
       {
@@ -1580,7 +1636,7 @@ async function callLLM(messages) {
         .map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
       const body = { model, messages: chatMessages, max_tokens: maxTokens, temperature };
       if (systemParts) body.system = systemParts;
-      const response = await axios.post(`${baseUrl}/messages`, body, {
+      const response = await axiosPostWithRetry(`${baseUrl}/messages`, body, {
         headers: {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
@@ -1598,7 +1654,7 @@ async function callLLM(messages) {
       return response.data.content?.[0]?.text || null;
     }
 
-    const response = await axios.post(
+    const response = await axiosPostWithRetry(
       `${baseUrl}/chat/completions`,
       { model, messages, max_tokens: maxTokens, temperature },
       {
@@ -1680,9 +1736,9 @@ function extractDates(text) {
     }
   }
 
-  // Pattern 2: "DD/MM[/YYYY] a/ate/pro/- DD/MM[/YYYY]"
-  // "ao", "pro", "pra" e o "dia" opcional cobrem "dia 05/01 ao dia 10/01" e "30/01 pro dia 31/01".
-  const slashRange = normalized.match(/(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?\s*(?:ate|ao|a|-|–|para|pro|pra)\s*(?:o\s+)?(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?/);
+  // Pattern 2: "DD/MM[/YYYY] a/ate/pro/-/e/espaço DD/MM[/YYYY]"
+  // Cobre "dia 05/01 ao dia 10/01", "30/01 pro dia 31/01", "12/12  13/12" e "12/12 e 13/12" (caso #20).
+  const slashRange = normalized.match(/(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?(?:\s*(?:ate|ao|a|-|–|para|pro|pra|\be\b)\s*|\s+)(?:o\s+)?(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?/);
   if (slashRange) {
     const dayIn = slashRange[1].padStart(2, '0');
     const monthIn = slashRange[2].padStart(2, '0');
@@ -1785,6 +1841,45 @@ function extractDates(text) {
     }
   }
 
+  // Pattern 5d: "dia 12 e 13 de dezembro" / "12 e 13 de janeiro" (conector "e" com mês explícito — caso #20)
+  const ptAndMonth = normalized.match(/(?:dias?\s+)?(\d{1,2})\s+e\s+(?:dia\s+)?(\d{1,2})\s+de\s+([a-z]+)(?:\s+de\s+(\d{4}))?/);
+  if (ptAndMonth) {
+    const dIn = parseInt(ptAndMonth[1], 10);
+    const dOut = parseInt(ptAndMonth[2], 10);
+    const month = MONTH_MAP[ptAndMonth[3]];
+    const year = ptAndMonth[4] || String(currentYear);
+    if (month && dIn >= 1 && dIn <= 31 && dOut >= 1 && dOut <= 31 && dOut !== dIn) {
+      let outYear = year;
+      if (dOut < dIn && !ptAndMonth[4]) {
+        outYear = String(parseInt(year, 10) + 1);
+      }
+      return {
+        checkIn: `${year}-${month}-${String(dIn).padStart(2, '0')}`,
+        checkOut: `${outYear}-${month}-${String(dOut).padStart(2, '0')}`,
+      };
+    }
+  }
+
+  // Pattern 5e: lista de dias separados por ponto antes do mês (ex.: "16.17.18 janeiro" — caso #21)
+  const dotDaysMonth = normalized.match(/(?:dias?\s+)?(\d{1,2})\.(\d{1,2})(?:\.(\d{1,2}))?\s+(?:de\s+)?([a-z]+)(?:\s+de\s+(\d{4}))?/);
+  if (dotDaysMonth) {
+    const d1 = parseInt(dotDaysMonth[1], 10);
+    const d2 = parseInt(dotDaysMonth[2], 10);
+    const d3 = dotDaysMonth[3] ? parseInt(dotDaysMonth[3], 10) : null;
+    const month = MONTH_MAP[dotDaysMonth[4]];
+    const year = dotDaysMonth[5] || String(currentYear);
+    const isAscendingDays = d3 != null
+      ? (d1 >= 1 && d1 <= 31 && d2 > d1 && d2 <= 31 && d3 > d2 && d3 <= 31)
+      : (d1 >= 1 && d1 <= 31 && d2 > d1 && d2 <= 31 && d2 - d1 <= 15);
+    if (month && isAscendingDays) {
+      const lastDay = d3 != null ? d3 : d2;
+      return {
+        checkIn: `${year}-${month}-${String(d1).padStart(2, '0')}`,
+        checkOut: `${year}-${month}-${String(lastDay).padStart(2, '0')}`,
+      };
+    }
+  }
+
   return null;
 }
 
@@ -1843,7 +1938,7 @@ function validateDates(checkIn, checkOut) {
 }
 
 // Cliente pedindo valor: só responde com cotação real, nunca com estimativa.
-const QUOTE_INTENT_PATTERN = /quanto\s+(?:custa|ficaria|fica|sai|sairia|seria|é|e\b|vou\s+pagar|vou\s+gastar)|(?:vou\s+pagar|vou\s+gastar)\s+quanto|qual\s+(?:o\s+|seria\s+o\s+)?(?:valor|pre[cç]o|total)|(?:e|sobre)\s+(?:o\s+)?(?:valor|pre[cç]o)|pre[cç]o|di[aá]ria|or[cç]amento|valores|total\s+(?:de|da|do)\b|quanto\s+por\s+noite/i;
+const QUOTE_INTENT_PATTERN = /quanto\s+(?:custa|ficaria|fica|sai|sairia|seria|é|e\b|vou\s+pagar|vou\s+gastar)|(?:fica|ficaria|custa|custaria|sai|sairia)\s+quanto\b|(?:vou\s+pagar|vou\s+gastar)\s+quanto|qual\s+(?:o\s+|seria\s+o\s+)?(?:valor|pre[cç]o|total)|(?:e|sobre)\s+(?:o\s+)?(?:valor|pre[cç]o)|pre[cç]o|di[aá]ria|or[cç]amento|valores|total\s+(?:de|da|do)\b|quanto\s+por\s+noite/i;
 
 function normalizeForMatch(text) {
   return String(text || '')
@@ -1859,10 +1954,18 @@ function detectQuoteRequest(text) {
 // Cliente aceita qualquer suíte (sem citar nome): a cotação usa o melhor encaixe.
 const ANY_ROOM_PATTERN = /qualquer\s+(?:uma|su[ií]te|op[cç][aã]o)|tanto\s+faz|a\s+que\s+(?:couber|servir)|pode\s+ser\s+(?:qualquer|a\s+melhor|essa\s+mesma)|escolhe\s+(?:voc[eê]|por\s+mim)/i;
 
-/** Suíte citada pelo cliente ("pode ser a Peró", "quero a Forte"). */
+/** Suíte citada pelo cliente ("pode ser a Peró", "quero a Forte", "valor da concha"). */
 function selectedRoomFromText(text) {
   const normalized = normalizeForMatch(text);
-  return ROOM_CATALOG.find((room) => normalized.includes(normalizeForMatch(room.name))) || null;
+  return ROOM_CATALOG.find((room) => {
+    const rNorm = normalizeForMatch(room.name);
+    if (normalized.includes(rNorm)) return true;
+    if (rNorm.endsWith('s') && rNorm.length >= 5) {
+      const singular = rNorm.slice(0, -1);
+      if (new RegExp(`\\b${singular}\\b`).test(normalized)) return true;
+    }
+    return false;
+  }) || null;
 }
 
 /** Suíte do catálogo pelo nome exato persistido no estado. */
@@ -2002,10 +2105,22 @@ function buildHandoffSummary({ phoneNumber, pushName, history, checkIn, checkOut
   const sumAdults = handoffState && handoffState.adults != null ? handoffState.adults : 0;
   const sumChildren = handoffState && handoffState.children != null ? handoffState.children : 0;
   const ages = (handoffState && handoffState.childrenAges) || [];
-  const agesLabel = ages.length > 0 ? ` (${ages.join(' e ')} anos)` : '';
-  const guestsLine = (sumAdults > 0 || sumChildren > 0)
-    ? `👥 Pessoas: ${sumAdults} adultos${sumChildren > 0 ? `, ${sumChildren} crianças${agesLabel}` : ''}\n`
-    : '';
+  const guestParts = [];
+  if (sumAdults > 0) guestParts.push(`${sumAdults} ${sumAdults === 1 ? 'adulto' : 'adultos'}`);
+  if (sumChildren > 0) {
+    const teenAges = ages.filter((a) => Number(a) >= 12);
+    const kidAges = ages.filter((a) => Number(a) < 12);
+    if (teenAges.length > 0 && kidAges.length === 0 && teenAges.length === sumChildren) {
+      guestParts.push(`${teenAges.length} ${teenAges.length === 1 ? 'adolescente' : 'adolescentes'} (${teenAges.join(' e ')} anos)`);
+    } else if (teenAges.length > 0 && kidAges.length > 0) {
+      guestParts.push(`${teenAges.length} ${teenAges.length === 1 ? 'adolescente' : 'adolescentes'} (${teenAges.join(' e ')} anos)`);
+      guestParts.push(`${kidAges.length} ${kidAges.length === 1 ? 'criança' : 'crianças'} (${kidAges.join(' e ')} anos)`);
+    } else {
+      const agesLabel = ages.length > 0 ? ` (${ages.join(' e ')} anos)` : '';
+      guestParts.push(`${sumChildren} ${sumChildren === 1 ? 'criança' : 'crianças'}${agesLabel}`);
+    }
+  }
+  const guestsLine = guestParts.length > 0 ? `👥 Pessoas: ${guestParts.join(', ')}\n` : '';
   const checkInBR = formatDateBR(finalCheckIn);
   const checkOutBR = formatDateBR(finalCheckOut);
   if (!checkInBR || !checkOutBR || /Invalid/i.test(checkInBR) || /Invalid/i.test(checkOutBR)) {
@@ -2232,6 +2347,74 @@ function escalateToAiReview(phoneNumber, { incidentType, reason, userMessage = '
   }
 }
 
+/**
+ * Monta resposta segura para violação de mínimo de diárias (caso #15):
+ * antes de sugerir estender a estadia (ex.: 25/12 -> 27/12), verifica se o período estendido
+ * não está em feriado lotado nem bloqueado/indisponível na HospedInn.
+ */
+async function buildMinNightsReply(phoneNumber, validation, totalGuests, isEs = false) {
+  if (!validation || !validation.minNightsViolation || !validation.checkIn || !validation.minNights) {
+    return validation ? validation.reason : '';
+  }
+  const minN = Number(validation.minNights);
+  const seasonTxt = validation.seasonLabel ? `*${validation.seasonLabel}*` : (isEs ? 'ese período' : 'esse período');
+  const ciDate = new Date(`${validation.checkIn}T12:00:00Z`);
+  if (isNaN(ciDate.getTime())) return validation.reason;
+  const extOutDate = new Date(ciDate.getTime() + minN * 86400000);
+  const extIn = validation.checkIn;
+  const extOut = extOutDate.toISOString().slice(0, 10);
+  const fmtShort = (iso) => { const p = String(iso).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}` : iso; };
+  const fmtFull = (iso) => { const p = String(iso).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : iso; };
+
+  const holidayOnExt = getSoldOutHolidayByDates(extIn, extOut);
+  let extUnavailable = !!holidayOnExt;
+  let extResult = null;
+  if (!extUnavailable) {
+    try {
+      extResult = await checkAvailability(extIn, extOut, totalGuests || undefined);
+      if (extResult && !extResult.error && extResult.available != null) {
+        const effExt = resolveEffectiveAvailability(extResult, totalGuests || undefined, null);
+        if (!effExt.effectivelyAvailable) extUnavailable = true;
+      }
+    } catch (_) { /* mantém oferta conservadora se a consulta falhar */ }
+  }
+
+  if (extUnavailable) {
+    const alts = await findAlternativeDates(extIn, extOut, totalGuests || undefined);
+    try {
+      persistResult(phoneNumber, 'availability', {
+        checkIn: extIn,
+        checkOut: extOut,
+        guests: totalGuests || null,
+        room: null,
+        ages: '',
+      }, { available: false, roomCount: 0, availableRooms: [] });
+    } catch (_) {}
+    let reply = isEs
+      ? `Para ${seasonTxt}, trabajamos con un mínimo de *${minN} noches*, y lamentablemente para esas fechas (${fmtShort(extIn)} al ${fmtShort(extOut)}) no tenemos disponibilidad 😔`
+      : `Para ${seasonTxt}, trabalhamos com o mínimo de *${minN} diárias*, e infelizmente para essas datas (${fmtShort(extIn)} a ${fmtShort(extOut)}) não temos disponibilidade 😔`;
+    if (Array.isArray(alts) && alts.length > 0) {
+      reply += isEs
+        ? `\n\n¡Pero tengo buenas noticias! Encontré disponibilidad para *${minN} noches* en estas fechas cercanas:`
+        : `\n\nMas tenho boas notícias! Encontrei disponibilidade para *${minN} diárias* nestas datas próximas:`;
+      alts.forEach((alt, idx) => {
+        const prefix = alts.length > 1 ? (isEs ? `Opción ${idx + 1}: ` : `Opção ${idx + 1}: `) : '';
+        reply += `\n🗓️ ${prefix}${fmtFull(alt.checkIn)} ${isEs ? 'al' : 'a'} ${fmtFull(alt.checkOut)}`;
+      });
+      reply += isEs ? '\n\n¿Alguna de estas opciones te sirve? 😊' : '\n\nAlguma dessas opções funciona para você? 😊';
+    } else {
+      reply += isEs
+        ? '\n\n¿Te gustaría que verifique disponibilidad para otras fechas?'
+        : '\n\nGostaria que eu verificasse disponibilidade para outras datas?';
+    }
+    return reply;
+  }
+
+  return isEs
+    ? `Para ${seasonTxt}, trabajamos con un mínimo de *${minN} noches*. ¿Te gustaría extender la estadía de *${fmtShort(extIn)} a ${fmtShort(extOut)}* (${minN} noches) para que te muestre las opciones disponibles?`
+    : `Para ${seasonTxt}, trabalhamos com o mínimo de *${minN} diárias*. Gostaria de estender a estadia de *${fmtShort(extIn)} a ${fmtShort(extOut)}* (${minN} noites) para eu verificar as opções certinhas para você?`;
+}
+
 async function handoffAfterFailure(phoneNumber, reason) {
   logWarn('[orchestrator] Availability check failed, handing off to human', { phoneNumber, reason });
   const lastUser = [...getHistory(phoneNumber)].reverse().find(m => m.role === 'user');
@@ -2345,6 +2528,19 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     }
   }
 
+  // PEDIDO DE INSTAGRAM / REDES SOCIAIS (caso #19): envia diretamente o link oficial sem encaminhar prematuramente
+  if (INSTAGRAM_REQUEST_PATTERN.test(cleanText)) {
+    const stIg = getState(phoneNumber) || {};
+    const igEs = stIg.language === 'es';
+    const igReply = igEs
+      ? `¡Claro! Aquí está nuestro Instagram oficial para que conozcas más del *Casarão do Luar* 📸✨\n${POUSADA_INSTAGRAM_URL}\n\nSi tenés cualquier otra duda o querés continuar con tu reserva, ¡estoy por acá!`
+      : `Claro! Aqui está o nosso Instagram oficial para você conhecer um pouquinho mais do *Casarão do Luar* 📸✨\n${POUSADA_INSTAGRAM_URL}\n\nQualquer outra dúvida ou quando quiser seguir com a reserva, é só me chamar por aqui!`;
+    logInfo('[orchestrator] Instagram requested — sending official link', { phoneNumber });
+    appendMessage(phoneNumber, 'assistant', igReply);
+    await humanDelay();
+    return { type: 'reply', content: igReply };
+  }
+
   // PEDIDO DE FOTOS DO LOCAL / POUSADA EM SI OU DOS QUARTOS: envia links oficiais do catálogo WhatsApp
   const LOCAL_PHOTOS_PATTERN = /(?:fotos?|imagens?|v[ií]deos?|ver|mostra[r]?)\s+(?:do\s+|da\s+|de\s+)?(?:local|pousada|casar[aã]o|espa[cç]o|estrutura|ambiente|[aá]rea\s+comum|[aá]reas\s+comuns|lugar|recep[cç][aã]o|jardim)/i;
   const ROOM_PHOTOS_PATTERN = /(?:fotos?|imagens?|v[ií]deos?|ver\s+(?:os\s+|as\s+)?(?:quartos?|su[ií]tes?|acomoda[cç][oõ]es?)|cat[aá]logo|mostra[r]?\s+(?:os\s+|as\s+)?(?:quartos?|su[ií]tes?))/i;
@@ -2417,12 +2613,39 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
   // Executa APÓS as guardas de silêncio/handoff para evitar persistir dados em conversas encerradas.
   // Merge parcial: só atualiza campos presentes na mensagem; campos omitidos preservam valores anteriores.
   const guestPartial = extractGuestsFromText(cleanText);
-  const datePartial = extractDates(cleanText);
+  const datePartialRaw = extractDates(cleanText);
+  // Ajusta datas no passado para o próximo ano já na FASE 0 (evita gravar "2026-01-09" quando já estamos em dez/2026 — caso #17)
+  let datePartial = datePartialRaw;
+  if (datePartialRaw && datePartialRaw.checkIn && datePartialRaw.checkOut) {
+    const todayF0 = new Date();
+    todayF0.setHours(0, 0, 0, 0);
+    const inF0 = new Date(datePartialRaw.checkIn + 'T00:00:00');
+    const outF0 = new Date(datePartialRaw.checkOut + 'T00:00:00');
+    if (!isNaN(inF0.getTime()) && !isNaN(outF0.getTime()) && inF0 < todayF0) {
+      inF0.setFullYear(inF0.getFullYear() + 1);
+      outF0.setFullYear(outF0.getFullYear() + 1);
+      datePartial = { checkIn: toISO(inF0), checkOut: toISO(outF0) };
+    }
+  }
   const roomPartial = selectedRoomFromText(cleanText);
   const stateUpdate = {};
   if (guestPartial.adults !== undefined) stateUpdate.adults = guestPartial.adults;
   if (guestPartial.children !== undefined) stateUpdate.children = guestPartial.children;
   if (guestPartial.childrenAges !== undefined) stateUpdate.childrenAges = guestPartial.childrenAges;
+  // Captura idade numérica curta sem "anos" (ex.: "16" ou "40 e 16") logo após a IA perguntar a idade da criança/adolescente (caso #23)
+  if (stateUpdate.childrenAges === undefined) {
+    const preStateAges = getState(phoneNumber) || {};
+    const expectedKids = stateUpdate.children !== undefined ? stateUpdate.children : (preStateAges.children || 0);
+    if (expectedKids > 0) {
+      const lastAssistAgeQ = [...getHistory(phoneNumber)].reverse().find(m => m.role === 'assistant' && m.content !== '[LOCATION_SENT]');
+      if (lastAssistAgeQ && /idade|edad/i.test(String(lastAssistAgeQ.content || '')) && !datePartial) {
+        const bareNums = (cleanText.match(/\b\d{1,2}\b/g) || []).map(n => parseInt(n, 10)).filter(n => n >= 0 && n <= 17);
+        if (bareNums.length > 0) {
+          stateUpdate.childrenAges = bareNums.slice(0, expectedKids);
+        }
+      }
+    }
+  }
   if (datePartial && datePartial.checkIn) stateUpdate.checkIn = datePartial.checkIn;
   if (datePartial && datePartial.checkOut) stateUpdate.checkOut = datePartial.checkOut;
   if (roomPartial) stateUpdate.selectedRoom = roomPartial.name;
@@ -2685,9 +2908,13 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
   const conversationState = getState(phoneNumber);
   let hasDates = extractDates(cleanText);
   const isConfirmation = CONFIRMATION_PATTERN.test(cleanText.trim());
-  // Resolve datas curtas ("12 a 14", "pode ser 03 a 05", "pode ser então do dia 12 ao 14") usando o mês já citado
+  // Resolve datas curtas ("12 a 14", "12 e 13", "pode ser 03 a 05", "pode ser então do dia 12 ao 14") usando o mês já citado
   // na conversa ou no checkIn anterior do estado, antes de cair nas datas antigas.
-  const shortRangeInput = !hasDates && cleanText.trim().match(/(?:^|\b(?:do|de|dia|entre|para|pra|em|ent[aã]o|pode\s+ser|ser|quero|queria|prefiro|fica(?:r)?|vamos|bora|muda(?:r)?|troca(?:r)?|ver|v[eê]|consulta(?:r)?|olh[ae]|checa(?:r)?)\s+)(?:do\s+)?(?:dia\s+)?(\d{1,2})\s+(?:ao|a|ate|até|-|–)\s+(?:o\s+)?(?:dia\s+)?(\d{1,2})(?!\s*(?:anos?|adultos?|pessoas?|crian[cç]as?|reais|h|horas?))\b/i);
+  const lastAssistantBeforeShort = [...historyForRegion].reverse().find(m => m.role === 'assistant' && m.content !== '[LOCATION_SENT]');
+  const wasAskingAgesOrGuests = !!(lastAssistantBeforeShort && /idade|edad|quantas\s+pessoas|adultos\s+e\s+crian/i.test(String(lastAssistantBeforeShort.content || '')));
+  const shortRangeStd = !hasDates && cleanText.trim().match(/(?:^|\b(?:do|de|dia|entre|para|pra|em|ent[aã]o|pode\s+ser|ser|quero|queria|prefiro|fica(?:r)?|vamos|bora|muda(?:r)?|troca(?:r)?|ver|v[eê]|consulta(?:r)?|olh[ae]|checa(?:r)?)\s+)(?:do\s+)?(?:dia\s+)?(\d{1,2})\s+(?:ao|a|ate|até|-|–)\s+(?:o\s+)?(?:dia\s+)?(\d{1,2})(?!\s*(?:anos?|adultos?|pessoas?|crian[cç]as?|reais|h|horas?))\b/i);
+  const shortRangeAnd = !hasDates && !shortRangeStd && !wasAskingAgesOrGuests && cleanText.trim().match(/^(?:(?:dias?|do\s+dia|para\s+os?\s+dias?)\s+)?(\d{1,2})\s+e\s+(?:dia\s+)?(\d{1,2})(?!\s*(?:anos?|adultos?|pessoas?|crian[cç]as?|reais|h|horas?))\s*[.!?]*$/i);
+  const shortRangeInput = shortRangeStd || (shortRangeAnd && parseInt(shortRangeAnd[2], 10) > parseInt(shortRangeAnd[1], 10) ? shortRangeAnd : null);
   if (shortRangeInput) {
     const dIn = parseInt(shortRangeInput[1], 10);
     const dOut = parseInt(shortRangeInput[2], 10);
@@ -2833,7 +3060,22 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
         checkOut: `${m[6]}-${m[5]}-${m[4]}`,
       });
     }
-    const explicitAcceptAlt = isConfirmation || /^(?:pode\s+ser|funciona|serve|sirve|sim|s[ií]|quero|quiero|essa|esa|fechado|bora|vamos|a\s+primeira|a\s+segunda|la\s+primera|la\s+segunda|op[cç][aã]o\s*[12]|opci[oó]n\s*[12]|primeira|segunda|primera|[12])\b/i.test(cleanText.trim());
+    // Fallback para alternativas formatadas por extenso pela LLM (ex.: "🗓️ 09 a 15 de janeiro de 2027." — caso #26)
+    if (altMatches.length === 0) {
+      for (const line of String(lastAssistantMsgForAlt.content || '').split(/\r?\n/)) {
+        if (!/🗓️/.test(line)) continue;
+        const parsedLine = extractDates(line);
+        if (parsedLine && parsedLine.checkIn && parsedLine.checkOut) {
+          const valAlt = validateDates(parsedLine.checkIn, parsedLine.checkOut);
+          altMatches.push({
+            checkIn: (valAlt && valAlt.checkIn) || parsedLine.checkIn,
+            checkOut: (valAlt && valAlt.checkOut) || parsedLine.checkOut,
+          });
+        }
+      }
+    }
+    const isFirstTimeRegionAnswer = /^(?:(?:e\s+a\s+|seria\s+(?:a\s+|minha\s+|nossa\s+)?|minha\s+|nossa\s+)?)?(?:primeira|primera)\s+vez\b/i.test(normalizeForMatch(cleanText).trim());
+    const explicitAcceptAlt = !isFirstTimeRegionAnswer && (isConfirmation || /^(?:pode\s+ser|funciona|serve|sirve|sim|s[ií]|quero|quiero|essa|esa|fechado|bora|vamos|a\s+primeira|a\s+segunda|la\s+primera|la\s+segunda|op[cç][aã]o\s*[12]|opci[oó]n\s*[12]|primeira|segunda|primera|[12])\b/i.test(cleanText.trim()));
     const singleAltQuoteAsk = altMatches.length === 1 && detectQuoteRequest(cleanText);
     if (altMatches.length > 0 && (explicitAcceptAlt || singleAltQuoteAsk)) {
       const wantsSecond = /(?:segunda|op[cç][aã]o\s*2|^2$)/i.test(cleanText.trim());
@@ -3143,7 +3385,8 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
   const lastAvailabilityParams = state.lastAvailability ? state.lastAvailability.params : null;
   const availabilityShown = !!lastAvailabilityParams;
 
-  if (quoteIntent || (availabilityShown && (roomMentionedInText || anyRoomAccepted))) {
+  const isRoomDifferenceQuestion = !quoteIntent && /(?:qual\s+(?:[eé]\s+)?a\s+diferen[cç]a|diferen[cç]a\s+(?:entre|do|da|dos|das)|o\s+que\s+(?:muda|tem\s+de\s+diferente)|como\s+[eé]\s+(?:o|a)\s+(?:quarto|su[ií]te))/i.test(cleanText);
+  if (quoteIntent || (availabilityShown && !isRoomDifferenceQuestion && (roomMentionedInText || anyRoomAccepted))) {
     // Usa estado estruturado como fonte primária; mensagem atual já foi integrada na FASE 0
     const freshState = getState(phoneNumber);
     let quoteDates = extractDates(cleanText) || (freshState.checkIn && freshState.checkOut ? { checkIn: freshState.checkIn, checkOut: freshState.checkOut } : null);
@@ -3163,10 +3406,14 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     if (!quoteDates) return askDates();
     const quoteValidation = validateDates(quoteDates.checkIn, quoteDates.checkOut);
     if (!quoteValidation.valid) {
-      appendMessage(phoneNumber, 'assistant', quoteValidation.reason);
-      return { type: 'reply', content: quoteValidation.reason };
+      const failReply = quoteValidation.minNightsViolation
+        ? await buildMinNightsReply(phoneNumber, quoteValidation, (quoteGuests.adults + quoteGuests.children) || undefined, isEs)
+        : quoteValidation.reason;
+      appendMessage(phoneNumber, 'assistant', failReply);
+      return { type: 'reply', content: failReply };
     }
     quoteDates = { checkIn: quoteValidation.checkIn, checkOut: quoteValidation.checkOut };
+    try { updateState(phoneNumber, { checkIn: quoteDates.checkIn, checkOut: quoteDates.checkOut }); } catch (_) {}
 
     // Se a data validada (ex.: data vencida empurrada para o próximo ano, como 2027-12-04)
     // estiver além do calendário aberto no tarifário, informa calendário fechado em vez de outside_table!
@@ -3589,8 +3836,13 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     const validation = validateDates(hasDates.checkIn, hasDates.checkOut);
     if (!validation.valid) {
       logInfo('[orchestrator] Date validation failed', { phoneNumber, reason: validation.reason });
-      appendMessage(phoneNumber, 'assistant', validation.reason);
-      return { type: 'reply', content: validation.reason };
+      const stMin = getState(phoneNumber) || {};
+      const gMin = ((stMin.adults || 0) + (stMin.children || 0)) || undefined;
+      const failReply = validation.minNightsViolation
+        ? await buildMinNightsReply(phoneNumber, validation, gMin, isEs)
+        : validation.reason;
+      appendMessage(phoneNumber, 'assistant', failReply);
+      return { type: 'reply', content: failReply };
     }
 
     // Usa datas corrigidas (com ano ajustado) se a validação retornou novas datas
@@ -3712,6 +3964,7 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
       ? await findAlternativeDates(finalCheckIn, finalCheckOut, totalGuests)
       : [];
     const reply = formatAvailabilityReply(result, finalCheckIn, finalCheckOut, totalGuests, selectedRoom, alternatives, currentLang);
+    // C1: persiste no estado as datas VALIDADAS (finalCheckIn/finalCheckOut), não as cruas.
     // Registra os parâmetros consultados: sem isso a cotação seguinte repete a consulta
     // à HospedInn com os mesmos dados (e o certo é reaproveitar o que já foi verificado).
     try {
@@ -4074,7 +4327,11 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     if (isPolicyFeeContext && norm && allowedPolicyFees.has(norm)) return false;
     return true;
   });
-  const HAS_AVAILABILITY_CLAIM = /(?:temos|h[aá]|est[aá])\s+(?:\d+\s+)?(?:vagas?|quartos?|su[ií]tes?|op[cç][oõ]es)\s+dispon[ií]ve|(?:su[ií]te|quarto)\s+(?:conchas|dunas|japon[eê]s|brava|per[oó]|foguete|siqueira|forte)\s+(?:est[aá]\s+)?dispon[ií]vel|dispon[ií]vel\s+para\s+(?:essas\s+datas|o\s+per[ií]odo)/i.test(whatsappSafeReply);
+  // Remove trechos explícitos de negação/indisponibilidade antes de testar afirmação positiva de vaga
+  // (corrige falsos positivos #16, #21 e #26 onde "não temos suítes disponíveis" / "não temos vagas disponíveis" disparava alucinacao_bloqueada).
+  const positiveAvailText = whatsappSafeReply
+    .replace(/(?:n[aã]o|no|sem|sin)\s+(?:temos|h[aá]|est[aá]|est[aã]o|tenemos|hay|dispon[ií]ve(?:l|is)?|vagas?)[^.!?\n]{0,90}/gi, '');
+  const HAS_AVAILABILITY_CLAIM = /(?:temos|h[aá]|est[aá])\s+(?:\d+\s+)?(?:vagas?|quartos?|su[ií]tes?|op[cç][oõ]es)\s+dispon[ií]ve|(?:su[ií]te|quarto)\s+(?:conchas|dunas|japon[eê]s|brava|per[oó]|foguete|siqueira|forte)\s+(?:est[aá]\s+)?dispon[ií]vel|dispon[ií]vel\s+para\s+(?:essas\s+datas|o\s+per[ií]odo)/i.test(positiveAvailText);
   const HAS_BOOKING_SUMMARY_OR_FORWARD = (
     /(?:👤\s*Nome:|📅\s*Check-?in:|🏡\s*Su[ií]te:)/i.test(whatsappSafeReply) &&
     /(?:encaminh|especialista|confirmar\s+(?:sua\s+)?reserva|dar\s+continuidade)/i.test(whatsappSafeReply)
@@ -4084,6 +4341,17 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     || !!(freshStateAfterLlm && freshStateAfterLlm.checkIn && getSoldOutHolidayByDates(freshStateAfterLlm.checkIn, freshStateAfterLlm.checkOut));
   const hasValidAvailability = !isLastAvailFalse && (toolState.available || !!(freshStateAfterLlm.lastAvailability && freshStateAfterLlm.lastAvailability.result && freshStateAfterLlm.lastAvailability.result.available === true));
   const hasValidQuote = !isLastAvailFalse && (toolState.quoteGenerated || !!(freshStateAfterLlm.quotePresented || freshStateAfterLlm.quoteGenerated));
+
+  const cleanUserTrim = String(cleanText || '').trim();
+  const userApprovedInCurrentTurn = !!(
+    cleanUserTrim && (
+      (EXPLICIT_RESERVE_PATTERN.test(cleanUserTrim) && !RESERVE_NEGATION_PATTERN.test(cleanUserTrim)) ||
+      (QUOTE_APPROVAL_PATTERN.test(cleanUserTrim) && !POLITE_OR_THINKING_PATTERN.test(cleanUserTrim)) ||
+      CONFIRMATION_PATTERN.test(cleanUserTrim) ||
+      REQUEST_HUMAN_PATTERN.test(cleanUserTrim) ||
+      /(?:parcela(?:m|r|mento|do)?|quantas\s+vezes|em\s+\d+\s*x\b|cart[aã]o\s+de\s+cr[eé]dito|chave\s+pix|mandar\s+o\s+pix|pagar\s+o\s+sinal)/i.test(cleanUserTrim)
+    )
+  );
 
   if (HAS_BOOKING_SUMMARY_OR_FORWARD && (!hasValidAvailability || !hasValidQuote)) {
     guardBlocked = true;
@@ -4103,6 +4371,15 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
       whatsappSafeReply = 'Antes de encaminhar para nosso especialista, preciso confirmar direitinho a disponibilidade e o valor da sua estadia. Quais datas e quantas pessoas você está planejando?';
     }
     finalReplyBlocks = null;
+  } else if (HAS_BOOKING_SUMMARY_OR_FORWARD && freshStateAfterLlm && freshStateAfterLlm.quotePresented && !toolState.handoffTriggered && !userApprovedInCurrentTurn) {
+    // Caso #23 (Fabiana "16 é PCD") e #19 (Cristina "Para mostrar para o meu noivo"):
+    // Impede que a IA envie resumo de encaminhamento sem o cliente ter aprovado a proposta!
+    guardBlocked = true;
+    logWarn('[orchestrator] Blocked premature text booking handoff without explicit client approval', { phoneNumber, userMsg: cleanUserTrim.slice(0, 80) });
+    whatsappSafeReply = isEs
+      ? '¡Anotado! Gracias por avisarme este detalle 😊 Quedo aquí a tu disposición — contame qué te pareció la propuesta o si tenés alguna duda antes de avanzar con la reserva.'
+      : 'Anotado! Obrigado por me avisar esse detalhe 😊 Fico por aqui à disposição — me conta o que você achou da proposta ou se ficou alguma dúvida antes de avançarmos com a reserva!';
+    finalReplyBlocks = null;
   } else if ((HAS_PRICE_CLAIM && !hasValidQuote) || (HAS_AVAILABILITY_CLAIM && !hasValidAvailability)) {
     guardBlocked = true;
     logWarn('[orchestrator] Hallucination blocked: unverified price or availability claim', { phoneNumber, HAS_PRICE_CLAIM, HAS_AVAILABILITY_CLAIM });
@@ -4116,35 +4393,44 @@ async function processMessage(phoneNumber, incomingText, pushName, options = {})
     whatsappSafeReply = 'Vou chamar nossa equipe aqui para confirmar esses detalhes certinhos para você. Um instante!';
     finalReplyBlocks = null;
   } else if (isLoopingReply(historyForRegion, whatsappSafeReply)) {
-    // Em coleta inicial (sem datas ou sem hóspedes ainda), em vez de desligar a IA por loop_detectado
-    // (ex.: cliente clicou no botão do anúncio novamente), desbloqueia com a próxima pergunta concreta!
-    const inEarlyCollection = !freshStateAfterLlm.lastAvailability && !freshStateAfterLlm.quotePresented
-      && (!freshStateAfterLlm.checkIn || !freshStateAfterLlm.checkOut || freshStateAfterLlm.adults == null || freshStateAfterLlm.adults <= 0);
-    const unblockReply = inEarlyCollection
-      ? ((!freshStateAfterLlm.checkIn || !freshStateAfterLlm.checkOut)
-        ? (isEs
-          ? 'Para ayudarte rapidito con disponibilidad y valores, ¿para qué fechas estás pensando en hospedarte?'
-          : 'Para eu te ajudar rapidinho com disponibilidade e valores, para quais datas você está pensando em se hospedar?')
-        : (isEs
-          ? 'Para avanzar con tu consulta, ¿cuántas personas se van a hospedar? (adultos y niños)'
-          : 'Para avançar com sua consulta, quantas pessoas vão se hospedar? (adultos e crianças)'))
-      : null;
-
-    if (unblockReply && !isLoopingReply(historyForRegion, unblockReply)) {
-      logWarn('[orchestrator] Prevented early-stage loop by advancing to next missing field instead of silencing AI', { phoneNumber });
-      whatsappSafeReply = unblockReply;
-      finalReplyBlocks = null;
+    // Se o próprio hóspede enviou exatamente a mesma pergunta 2x seguidas (ex.: "Aceitam pet?" 2x em 8s — caso #25),
+    // repetir a resposta factual correta NÃO é loop da IA — não pausa a IA nem abre incidente!
+    const recentUsersForLoop = historyForRegion.filter(m => m.role === 'user').slice(-2);
+    const userRepeatedSameMsg = recentUsersForLoop.length === 2
+      && normalizeForMatch(recentUsersForLoop[0].content).replace(/\s+/g, ' ').trim() === normalizeForMatch(recentUsersForLoop[1].content).replace(/\s+/g, ' ').trim();
+    if (userRepeatedSameMsg) {
+      logInfo('[orchestrator] Guest repeated identical message — allowing factual reply without loop_detectado escalation', { phoneNumber });
     } else {
-      guardBlocked = true;
-      escalateToAiReview(phoneNumber, {
-        incidentType: 'loop_detectado',
-        reason: 'IA tentou repetir exatamente a mesma resposta anterior para o hóspede.',
-        userMessage: cleanText,
-        aiReply: whatsappSafeReply,
-        suggestion: 'Analisar a mensagem do hóspede que não foi entendida pelo fluxo/prompt e adicionar tratamento para esse cenário.',
-      });
-      whatsappSafeReply = 'Vou chamar nossa equipe aqui para te ajudar pessoalmente com esse detalhe. Um instante!';
-      finalReplyBlocks = null;
+      // Em coleta inicial (sem datas ou sem hóspedes ainda), em vez de desligar a IA por loop_detectado
+      // (ex.: cliente clicou no botão do anúncio novamente), desbloqueia com a próxima pergunta concreta!
+      const inEarlyCollection = !freshStateAfterLlm.lastAvailability && !freshStateAfterLlm.quotePresented
+        && (!freshStateAfterLlm.checkIn || !freshStateAfterLlm.checkOut || freshStateAfterLlm.adults == null || freshStateAfterLlm.adults <= 0);
+      const unblockReply = inEarlyCollection
+        ? ((!freshStateAfterLlm.checkIn || !freshStateAfterLlm.checkOut)
+          ? (isEs
+            ? 'Para ayudarte rapidito con disponibilidad y valores, ¿para qué fechas estás pensando en hospedarte?'
+            : 'Para eu te ajudar rapidinho com disponibilidade e valores, para quais datas você está pensando em se hospedar?')
+          : (isEs
+            ? 'Para avanzar con tu consulta, ¿cuántas personas se van a hospedar? (adultos y niños)'
+            : 'Para avançar com sua consulta, quantas pessoas vão se hospedar? (adultos e crianças)'))
+        : null;
+
+      if (unblockReply && !isLoopingReply(historyForRegion, unblockReply)) {
+        logWarn('[orchestrator] Prevented early-stage loop by advancing to next missing field instead of silencing AI', { phoneNumber });
+        whatsappSafeReply = unblockReply;
+        finalReplyBlocks = null;
+      } else {
+        guardBlocked = true;
+        escalateToAiReview(phoneNumber, {
+          incidentType: 'loop_detectado',
+          reason: 'IA tentou repetir exatamente a mesma resposta anterior para o hóspede.',
+          userMessage: cleanText,
+          aiReply: whatsappSafeReply,
+          suggestion: 'Analisar a mensagem do hóspede que não foi entendida pelo fluxo/prompt e adicionar tratamento para esse cenário.',
+        });
+        whatsappSafeReply = 'Vou chamar nossa equipe aqui para te ajudar pessoalmente com esse detalhe. Um instante!';
+        finalReplyBlocks = null;
+      }
     }
   } else if (llmReply && AI_UNCERTAINTY_PATTERN.test(whatsappSafeReply)) {
     escalateToAiReview(phoneNumber, {

@@ -4,6 +4,8 @@
  *   saudacao -> regiao -> coleta -> disponibilidade -> cotacao -> fechamento
  */
 
+const { getPricingConfig, getMinNightsForPeriod, formatBRL: formatPricingBRL } = require('../utils/pricing');
+
 const ROOM_CATALOG = [
   { name: 'Conchas', capacity: 2, link: 'https://wa.me/p/32911552961792836/5522992659153' },
   { name: 'Dunas', capacity: 3, link: 'https://wa.me/p/32628577176790968/5522992659153' },
@@ -91,7 +93,7 @@ function computeJourneyStage(state = {}, history = []) {
       stage: 'cotacao',
       label: 'Cotação apresentada',
       missingFields,
-      directive: 'ETAPA ATUAL [COTAÇÃO APRESENTADA]: A cotação oficial já foi enviada. Responda dúvidas pontuais (FAQ), não repita valores espontaneamente e chame `handoff_to_human` imediatamente se o cliente aprovar, escolher suíte ou pedir para reservar/fechar. Se o cliente mudar datas ou hóspedes, chame `check_availability` e `calculate_quote` novamente.',
+      directive: 'ETAPA ATUAL [COTAÇÃO APRESENTADA]: A cotação oficial já foi enviada. Responda dúvidas pontuais (FAQ) e acolha observações do hóspede sem repetir valores espontaneamente. Só chame `handoff_to_human` se o cliente aprovar a proposta, pedir para reservar/fechar ou pedir atendimento humano — NUNCA encaminhe nem envie resumo de fechamento quando o cliente apenas enviar um detalhe adicional, dúvida ou comentário (ex.: PCD, pet, Instagram, "vou mostrar para meu noivo/família") sem aprovar a proposta. Se o cliente mudar datas ou hóspedes, chame `check_availability` e `calculate_quote` novamente.',
     };
   }
 
@@ -179,9 +181,17 @@ function detectObjectionOrOfftrack(text) {
   }
 
   if (/(?:aceita\s+pet|\bpets?\b|cachorro|c[aã]o|gato|animal\s+de\s+estima|animais)/.test(norm)) {
+    let petFeeVal = 50;
+    try {
+      const cfg = getPricingConfig();
+      if (cfg && cfg.policies && cfg.policies.petFee != null && !isNaN(Number(cfg.policies.petFee))) {
+        petFeeVal = Number(cfg.policies.petFee);
+      }
+    } catch (_) {}
+    const petFeeStr = typeof formatPricingBRL === 'function' ? formatPricingBRL(petFeeVal) : `R$ ${petFeeVal.toFixed(2).replace('.', ',')}`;
     return {
       type: 'pet',
-      guidance: 'DÚVIDA [PETS]: Responda com simpatia que aceitamos pets de até 10 kg com taxa adicional de R$ 90,00. Em seguida, retome suavemente a etapa atual da jornada com 1 única pergunta (nunca introduza esse assunto espontaneamente).',
+      guidance: `DÚVIDA [PETS]: Responda com simpatia que aceitamos pets de até 10 kg com taxa adicional única de ${petFeeStr}. Em seguida, retome suavemente a etapa atual da jornada com 1 única pergunta (nunca introduza esse assunto espontaneamente).`,
     };
   }
 
@@ -240,6 +250,20 @@ function buildStageDirective({ state, history, pushName, phoneNumber, todayIso, 
 
   if (saidOnlyAdults) {
     lines.push('[REGRA OBRIGATÓRIA] O cliente já afirmou que são APENAS ADULTOS. É PROIBIDO perguntar sobre crianças ou idades.');
+  }
+
+  if (s.checkIn && s.checkOut) {
+    try {
+      const inD = new Date(`${s.checkIn}T00:00:00`);
+      const outD = new Date(`${s.checkOut}T00:00:00`);
+      const nightsCount = Math.round((outD.getTime() - inD.getTime()) / 86400000);
+      if (nightsCount >= 1) {
+        const minInfo = getMinNightsForPeriod(s.checkIn, s.checkOut);
+        if (minInfo && minInfo.minNights > 1 && nightsCount < minInfo.minNights) {
+          lines.push(`[REGRA MÍNIMO DE DIÁRIAS] O período ${minInfo.seasonLabel || 'selecionado'} exige no mínimo ${minInfo.minNights} diárias (o hóspede pediu ${nightsCount}). É PROIBIDO oferecer consultar apenas ${nightsCount} diária e PROIBIDO sugerir datas estendidas sem antes verificar disponibilidade real via check_availability. Se o hóspede confirmar que só pode ${nightsCount} noite, agradeça com empatia sem insistir em datas indisponíveis.`);
+        }
+      }
+    } catch (_) {}
   }
 
   return { journey, objection, content: lines.join('\n') };

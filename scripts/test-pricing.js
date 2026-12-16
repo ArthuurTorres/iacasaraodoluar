@@ -63,10 +63,11 @@ check('criança de 12 anos paga como adulto adicional', () => {
   assert.strictEqual(q.extrasPerNight, 120);
 });
 
+// Dezembro vai até 29/12 e o Réveillon começa em 30/12 (ver 44cd6b1).
 check('cada noite vale pela sua própria data (atravessa temporadas)', () => {
-  const q = calculateQuote('2026-12-27', '2026-12-30', 2, []);
-  assert.deepStrictEqual(q.nightlyPrices, [299.9, 499, 499]);
-  assert.strictEqual(Math.round(q.total * 100) / 100, 1297.9);
+  const q = calculateQuote('2026-12-28', '2026-12-31', 2, []);
+  assert.deepStrictEqual(q.nightlyPrices, [299.9, 299.9, 499]);
+  assert.strictEqual(Math.round(q.total * 100) / 100, 1098.8);
   assert.strictEqual(q.distinctNightly.length, 2);
 });
 
@@ -216,6 +217,35 @@ function webhook(phone, text) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// O cenário precisa de datas FUTURAS, dentro da tabela, numa temporada de R$ 299,90
+// e fora dos feriados lotados (Réveillon/Carnaval). Datas fixas ("5 a 10 de dezembro")
+// vencem com o tempo e caem em "calendário fechado".
+const MONTHS_PT = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+function pickScenarioWindow() {
+  const orchSrc = fs.readFileSync(path.join(ROOT, 'src', 'orchestrator.js'), 'utf8');
+  const iso = (name) => (orchSrc.match(new RegExp(`${name}\\s*=\\s*'(\\d{4}-\\d{2}-\\d{2})'`)) || [])[1];
+  const blocked = [
+    [iso('REVEILLON_START_ISO'), iso('REVEILLON_END_ISO')],
+    [iso('CARNAVAL_START_ISO'), iso('CARNAVAL_END_ISO')],
+  ].filter(([a, b]) => a && b);
+  const day = 86400000;
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  const start = new Date(Date.UTC(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()) + 21 * day);
+  for (let i = 0; i < 400; i++) {
+    const cin = new Date(start.getTime() + i * day);
+    const cout = new Date(cin.getTime() + 5 * day);
+    if (cin.getUTCMonth() !== cout.getUTCMonth()) continue;
+    const [a, b] = [fmt(cin), fmt(cout)];
+    if (blocked.some(([s, e]) => a <= e && b > s)) continue;
+    const q = calculateQuote(a, b, 4, []);
+    if (!q.ok || !q.nightlyPrices.every((p) => p === 299.9)) continue;
+    return { checkIn: a, checkOut: b, text: `${cin.getUTCDate()} a ${cout.getUTCDate()} de ${MONTHS_PT[cin.getUTCMonth()]}` };
+  }
+  throw new Error('Nenhuma janela futura de 5 noites a R$ 299,90 na tabela de preços — atualize a tabela/teste.');
+}
+const SCENARIO = pickScenarioWindow();
+console.log(`\njanela do cenário: ${SCENARIO.text} (${SCENARIO.checkIn} → ${SCENARIO.checkOut})`);
+
 async function main() {
   let originalState = null;
   try { originalState = fs.readFileSync(STATE_FILE, 'utf-8'); } catch { originalState = null; }
@@ -264,7 +294,7 @@ async function main() {
   clearHistory(phone);
   resumeAI(phone);
 
-  for (const msg of ['oi', 'Gostaria de ver disponibilidade', 'ainda nao', '4 adultos', '5 a 10 de dezembro']) {
+  for (const msg of ['oi', 'Gostaria de ver disponibilidade', 'ainda nao', '4 adultos', SCENARIO.text]) {
     await webhook(phone, msg);
     await sleep(2500);
   }
@@ -289,7 +319,7 @@ async function main() {
   const all = quoteTexts.join(' ');
 
   check('cotação foi enviada ao cliente', () => assert.ok(quoteTexts.length > 0, 'nada enviado'));
-  check('totais seguem a tabela (dezembro, 5 noites, 4 adultos)', () => {
+  check('totais seguem a tabela (temporada R$ 299,90, 5 noites, 4 adultos)', () => {
     assert.ok(/Diária \(casal\): R\$ 299,90/.test(all), `diária do casal ausente em: ${all}`);
     assert.ok(/Hóspedes adicionais: R\$ 240,00/.test(all), `adicionais ausentes em: ${all}`);
     assert.ok(/Total \(5 noites\): R\$ 2\.699,50/.test(all), `total ausente em: ${all}`);
@@ -320,7 +350,7 @@ async function main() {
   const childPhone = '5522997000002';
   clearHistory(childPhone);
   resumeAI(childPhone);
-  for (const msg of ['oi', 'Somos 2 adultos e 2 criancas', '5 a 10 de dezembro']) {
+  for (const msg of ['oi', 'Somos 2 adultos e 2 criancas', SCENARIO.text]) {
     await webhook(childPhone, msg);
     await sleep(2500);
   }
