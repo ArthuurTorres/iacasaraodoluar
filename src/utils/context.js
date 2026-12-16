@@ -350,6 +350,18 @@ function getDb() {
       } catch (_) { /* backfill opcional não deve bloquear abertura do banco */ }
       db.prepare('INSERT INTO schema_version (version) VALUES (21)').run();
     }
+    // Migration v22: persiste idioma escolhido pelo hóspede (language: 'pt'|'es', language_asked)
+    const hasVersion22 = db.prepare('SELECT version FROM schema_version WHERE version = 22').get();
+    if (!hasVersion22) {
+      const cols = db.prepare('PRAGMA table_info(conversation_state)').all();
+      if (!cols.some(c => c.name === 'language')) {
+        db.exec('ALTER TABLE conversation_state ADD COLUMN language TEXT');
+      }
+      if (!cols.some(c => c.name === 'language_asked')) {
+        db.exec('ALTER TABLE conversation_state ADD COLUMN language_asked INTEGER DEFAULT 0');
+      }
+      db.prepare('INSERT INTO schema_version (version) VALUES (22)').run();
+    }
   }
   return db;
 }
@@ -457,14 +469,15 @@ const stmtGetState = () => getDb().prepare(`
          COALESCE(quote_generated, 0) AS quote_generated,
          COALESCE(handoff_confirmed, 0) AS handoff_confirmed,
          kanban_stage, stay_status, notes,
-         COALESCE(followup_attempts, 0) AS followup_attempts, followup_sent_at
+         COALESCE(followup_attempts, 0) AS followup_attempts, followup_sent_at,
+         language, COALESCE(language_asked, 0) AS language_asked
   FROM conversation_state
   WHERE phone_number = ?
 `);
 
 const stmtUpsertState = () => getDb().prepare(`
-  INSERT INTO conversation_state (phone_number, stage, check_in, check_out, adults, children, children_ages, selected_room, last_availability, last_quote, updated_at, region_asked, region_known, quote_presented, quote_generated, handoff_confirmed)
-  VALUES (@phone_number, @stage, @check_in, @check_out, @adults, @children, @children_ages, @selected_room, @last_availability, @last_quote, @updated_at, @region_asked, @region_known, @quote_presented, @quote_generated, @handoff_confirmed)
+  INSERT INTO conversation_state (phone_number, stage, check_in, check_out, adults, children, children_ages, selected_room, last_availability, last_quote, updated_at, region_asked, region_known, quote_presented, quote_generated, handoff_confirmed, language, language_asked)
+  VALUES (@phone_number, @stage, @check_in, @check_out, @adults, @children, @children_ages, @selected_room, @last_availability, @last_quote, @updated_at, @region_asked, @region_known, @quote_presented, @quote_generated, @handoff_confirmed, @language, @language_asked)
   ON CONFLICT(phone_number) DO UPDATE SET
     stage = COALESCE(@stage, stage),
 	    check_in = COALESCE(@check_in, check_in),
@@ -480,7 +493,9 @@ const stmtUpsertState = () => getDb().prepare(`
     region_known = @region_known,
     quote_presented = @quote_presented,
     quote_generated = @quote_generated,
-    handoff_confirmed = @handoff_confirmed
+    handoff_confirmed = @handoff_confirmed,
+    language = @language,
+    language_asked = @language_asked
 `);
 
 function rowToState(row) {
@@ -518,6 +533,8 @@ function rowToState(row) {
     notes: row.notes || '',
     followupAttempts: Number(row.followup_attempts || 0),
     followupSentAt: row.followup_sent_at || null,
+    language: row.language || null,
+    languageAsked: !!row.language_asked,
     updatedAt: row.updated_at,
   };
 }
@@ -540,6 +557,8 @@ function stateToParams(state) {
     quote_presented: state.quotePresented ? 1 : 0,
     quote_generated: state.quoteGenerated ? 1 : 0,
     handoff_confirmed: state.handoffConfirmed ? 1 : 0,
+    language: state.language || null,
+    language_asked: state.languageAsked ? 1 : 0,
   };
 }
 
@@ -673,9 +692,9 @@ function extractGuestsFromText(text) {
     const next = (ageParts[i + 1] || '').toLowerCase();
     const afterNext = (ageParts[i + 2] || '').toLowerCase();
     const afterAfterNext = (ageParts[i + 3] || '').toLowerCase();
-    if (/^anos?$/.test(next)) {
+    if (/^a[nñ]os?$/.test(next)) {
       ages.push(num);
-    } else if (/^(?:e|,|-|–)$/.test(next) && !isNaN(parseInt(afterNext, 10)) && /^anos?$/.test(afterAfterNext)) {
+    } else if (/^(?:e|y|,|-|–)$/.test(next) && !isNaN(parseInt(afterNext, 10)) && /^a[nñ]os?$/.test(afterAfterNext)) {
       ages.push(num);
     }
   }
@@ -799,6 +818,8 @@ function getState(phoneNumber) {
     quotePresented: false,
     quoteGenerated: false,
     handoffConfirmed: false,
+    language: null,
+    languageAsked: false,
     updatedAt: new Date().toISOString(),
   };
 
@@ -898,6 +919,8 @@ function updateState(phoneNumber, partial) {
   if (partial.quotePresented !== undefined) merged.quotePresented = !!partial.quotePresented;
   if (partial.quoteGenerated !== undefined) merged.quoteGenerated = !!partial.quoteGenerated;
   if (partial.handoffConfirmed !== undefined) merged.handoffConfirmed = !!partial.handoffConfirmed;
+  if (partial.language !== undefined) merged.language = partial.language || null;
+  if (partial.languageAsked !== undefined) merged.languageAsked = !!partial.languageAsked;
 
   // Invalidação só zera o que existe: num estado ainda sem orçamento (hidratação
   // ou primeiro preenchimento) não há proposta antiga para derrubar, então as
@@ -964,6 +987,8 @@ function persistResult(phoneNumber, type, params, result) {
         quotePresented: false,
         quoteGenerated: false,
         handoffConfirmed: false,
+        language: null,
+        languageAsked: false,
         updatedAt: new Date().toISOString(),
       };
       stmtUpsertState().run(stateToParams(emptyState));
