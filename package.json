@@ -1,5 +1,5 @@
 {
-  "name": "ia-sdr-pousada",
+  "name": "iacasaraodoluar",
   "version": "1.0.0",
   "description": "IA SDR para atendimento de hóspedes via WhatsApp",
   "main": "src/server.js",

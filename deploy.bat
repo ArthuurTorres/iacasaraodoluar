@@ -218,7 +218,7 @@ goto MENU
 set ADMIN_TOKEN=
 set ENV_FILE=%~dp0.env
 if not exist "!ENV_FILE!" set ENV_FILE=%~dp0..\..\.env
-if not exist "!ENV_FILE!" set ENV_FILE=C:\Users\Arthur\iadoluar\.claude\worktrees\ia-sdr-pousada\.env
+if not exist "!ENV_FILE!" set ENV_FILE=C:\Users\Arthur\iacasaraodoluar\.claude\worktrees\ia-sdr-pousada\.env
 if exist "!ENV_FILE!" (
     for /f "usebackq tokens=1,* delims==" %%a in ("!ENV_FILE!") do (
         if "%%a"=="ADMIN_TOKEN" set ADMIN_TOKEN=%%b
