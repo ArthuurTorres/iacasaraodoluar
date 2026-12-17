@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { exec, execSync } = require('child_process');
 const express = require('express');
 const { processMessage } = require('./orchestrator');
-const { sendText, deleteMessageForEveryone, sendMediaBase64, sendWhatsAppAudio, sendTyping, sendLocation, isBotSentMessage, fetchProfilePictureUrl } = require('./adapters/evolution');
+const { sendText, deleteMessageForEveryone, sendMediaBase64, sendWhatsAppAudio, sendTyping, sendLocation, isBotSentMessage, fetchProfilePictureUrl, getConnectionStatus, connectInstance, restartInstance, logoutInstance } = require('./adapters/evolution');
 const { getCalendarData, checkAvailability } = require('./adapters/hospedinn');
 const { getCatalog, updateCatalogItem, getCatalogImagePath } = require('./utils/catalog');
 const { recommendRooms } = require('./orchestrator/journey');
@@ -2877,6 +2877,54 @@ app.post('/admin/followups/:phone/send', requireAdmin, async (req, res) => {
   }
 });
 
+// Conexão WhatsApp (Evolution API) — status, QR Code, restart e logout direto pelo painel admin
+app.get('/admin/whatsapp/status', requireAdmin, async (_req, res) => {
+  try {
+    const info = await getConnectionStatus();
+    res.json(info);
+  } catch (err) {
+    logError('[admin] Falha ao consultar status WhatsApp', err.message);
+    res.status(500).json({ ok: false, error: 'Falha ao consultar status do WhatsApp' });
+  }
+});
+
+app.post('/admin/whatsapp/connect', requireAdmin, async (_req, res) => {
+  try {
+    const result = await connectInstance();
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (err) {
+    logError('[admin] Falha ao gerar QR Code WhatsApp', err.message);
+    res.status(500).json({ ok: false, error: 'Falha ao gerar QR Code' });
+  }
+});
+
+app.post('/admin/whatsapp/restart', requireAdmin, async (_req, res) => {
+  try {
+    const result = await restartInstance();
+    logInfo('[admin] Instância WhatsApp reiniciada via painel', { instance: result.instance, state: result.state });
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (err) {
+    logError('[admin] Falha ao reiniciar instância WhatsApp', err.message);
+    res.status(500).json({ ok: false, error: 'Falha ao reiniciar conexão' });
+  }
+});
+
+app.post('/admin/whatsapp/logout', requireAdmin, async (_req, res) => {
+  try {
+    const out = await logoutInstance();
+    if (!out.ok) {
+      return res.status(502).json(out);
+    }
+    logInfo('[admin] Logout da instância WhatsApp realizado via painel', { instance: out.instance });
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const qr = await connectInstance();
+    res.json({ ok: true, loggedOut: true, ...qr });
+  } catch (err) {
+    logError('[admin] Falha ao desconectar WhatsApp', err.message);
+    res.status(500).json({ ok: false, error: 'Falha ao desconectar WhatsApp' });
+  }
+});
+
 // PWA manifest & service worker
 app.get('/manifest.json', (_req, res) => {
   res.type('application/manifest+json').sendFile(path.join(__dirname, '..', 'public', 'manifest.json'));
@@ -2893,6 +2941,9 @@ app.get('/tags.js', (_req, res) => {
 });
 app.get('/datepicker.js', (_req, res) => {
   res.type('application/javascript').sendFile(path.join(__dirname, '..', 'public', 'datepicker.js'));
+});
+app.get('/whatsapp-qr.js', (_req, res) => {
+  res.type('application/javascript').sendFile(path.join(__dirname, '..', 'public', 'whatsapp-qr.js'));
 });
 
 // Admin panel (public page; endpoints still require token)

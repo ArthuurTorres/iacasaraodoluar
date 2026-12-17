@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/admin.css?v=20261128j">
+<link rel="stylesheet" href="/admin.css?v=20261217a">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js" defer></script>
 </head>
 <body>
@@ -163,6 +163,16 @@
         <button class="nav-item" data-screen="functions"><svg class="ico"><use href="#i-concierge"/></svg> Serviços</button>
       </nav>
     </div>
+
+    <!-- Compact WhatsApp Connection / QR Button -->
+    <button type="button" class="rail-wa-btn" id="rail-wa-btn" title="Ver status da conexão WhatsApp ou escanear QR Code">
+      <span id="wa-rail-dot" class="status-dot"></span>
+      <span class="rail-wa-txt">
+        <span class="rail-wa-lbl">WhatsApp · QR Code</span>
+        <span id="wa-rail-sub" class="rail-wa-sub">Verificando...</span>
+      </span>
+      <span class="rail-wa-ico" aria-hidden="true">QR</span>
+    </button>
 
     <!-- Compact Global AI Switch at the Bottom of Sidebar -->
     <div class="rail-ai-compact" id="rail-ai-box" title="Controla se a IA responde automaticamente no WhatsApp">
@@ -2013,6 +2023,45 @@
 
 <!-- FLOATING HOVER POPOVER FOR BOOKING BARS -->
 <div id="cal-tooltip" class="cal-tooltip" aria-hidden="true"></div>
+
+<!-- MODAL CONEXÃO WHATSAPP & QR CODE -->
+<div id="wa-qr-modal" class="overlay" role="dialog" aria-modal="true" aria-label="Conexão WhatsApp e QR Code">
+  <div class="modal wa-qr-modal">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3 style="margin:0;font-size:1.1rem">📱 Conexão WhatsApp</h3>
+          <span id="wa-m-pill" class="pill pill-neutral">Verificando...</span>
+        </div>
+        <p id="wa-m-meta" style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">Instância Evolution API</p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="wa-m-close">✕</button>
+    </div>
+
+    <div id="wa-m-qr-wrap" class="wa-qr-box">
+      <img id="wa-m-qr-img" alt="QR Code WhatsApp" style="display:none;width:256px;height:256px;object-fit:contain;border-radius:10px">
+      <canvas id="wa-m-qr-canvas" style="display:none;border-radius:10px"></canvas>
+      <div id="wa-m-qr-empty" class="wa-qr-empty">Verificando conexão...</div>
+    </div>
+
+    <div id="wa-m-pair" class="wa-pair-box" style="display:none">
+      <span>Código de pareamento:</span>
+      <strong id="wa-m-pair-code"></strong>
+    </div>
+
+    <ol class="wa-qr-steps">
+      <li>No celular da pousada, abra o <strong>WhatsApp</strong> → <strong>Aparelhos conectados</strong>.</li>
+      <li>Se estiver travado, desconecte o aparelho antigo (<em>OrionDesign / Chrome</em>) e clique em <strong>Desconectar e gerar novo QR</strong> abaixo.</li>
+      <li>Toque em <strong>Conectar um aparelho</strong> e aponte a câmera para o QR Code acima.</li>
+    </ol>
+
+    <div class="wa-qr-actions">
+      <button type="button" class="btn btn-brand btn-sm" id="wa-btn-qr">Atualizar / Gerar QR</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="wa-btn-restart">Reiniciar conexão</button>
+      <button type="button" class="btn btn-ghost btn-sm wa-btn-danger" id="wa-btn-logout">Desconectar e gerar novo QR</button>
+    </div>
+  </div>
+</div>
 
 <!-- MODAL AJUSTAR SALDO / RECARGA DE CRÉDITOS DA IA -->
 <div id="ai-credits-modal" class="overlay" role="dialog" aria-modal="true" aria-label="Saldo de Créditos da IA">
@@ -7155,5 +7204,6 @@ setInterval(function(){
 <script src="/resources.js?v=20261128f"></script>
 <script src="/pricing.js"></script>
 <script src="/tags.js?v=20261128h"></script>
+<script src="/whatsapp-qr.js?v=20261217a"></script>
 </body>
 </html>

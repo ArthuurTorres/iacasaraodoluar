@@ -342,4 +342,148 @@ async function fetchProfilePictureUrl(phoneNumber) {
   }
 }
 
-module.exports = { sendText, deleteMessageForEveryone, sendMedia, sendMediaBase64, sendWhatsAppAudio, sendTyping, sendLocation, recordBotSent, isBotSentMessage, fetchProfilePictureUrl };
+function getRootUrl() {
+  return (process.env.EVOLUTION_API_URL || 'http://localhost:8080').replace(/\/+$/, '');
+}
+
+async function getConnectionStatus() {
+  const instance = getInstanceName();
+  const rootUrl = getRootUrl();
+  if (!process.env.EVOLUTION_API_KEY) {
+    return { ok: false, instance, state: 'unconfigured', connected: false, error: 'EVOLUTION_API_KEY não configurada' };
+  }
+  try {
+    const [stateRes, infoRes] = await Promise.all([
+      axios.get(`${rootUrl}/instance/connectionState/${encodeURIComponent(instance)}`, {
+        headers: getHeaders(),
+        timeout: getTimeout(),
+      }).catch((e) => ({ data: null, _err: e })),
+      axios.get(`${rootUrl}/instance/fetchInstances?instanceName=${encodeURIComponent(instance)}`, {
+        headers: getHeaders(),
+        timeout: getTimeout(),
+      }).catch(() => ({ data: null })),
+    ]);
+
+    const stateData = stateRes.data || {};
+    const instObj = Array.isArray(infoRes.data) ? infoRes.data[0] : (infoRes.data || {});
+    const state = String(
+      stateData?.instance?.state ||
+      stateData?.state ||
+      instObj?.connectionStatus ||
+      'unknown'
+    ).toLowerCase();
+
+    if (stateRes._err && state === 'unknown') {
+      const status = stateRes._err.response?.status;
+      return { ok: false, instance, state: 'error', connected: false, error: status ? `HTTP ${status}` : stateRes._err.message };
+    }
+
+    const ownerJid = instObj?.ownerJid || null;
+    const ownerNumber = ownerJid ? String(ownerJid).split('@')[0].replace(/\D/g, '') : null;
+
+    return {
+      ok: true,
+      instance,
+      state,
+      connected: state === 'open',
+      ownerJid,
+      ownerNumber,
+      profileName: instObj?.profileName || null,
+      updatedAt: instObj?.updatedAt || null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      instance,
+      state: 'error',
+      connected: false,
+      error: error.response ? `HTTP ${error.response.status}` : error.message,
+    };
+  }
+}
+
+async function connectInstance() {
+  const instance = getInstanceName();
+  const rootUrl = getRootUrl();
+  try {
+    const res = await axios.get(`${rootUrl}/instance/connect/${encodeURIComponent(instance)}`, {
+      headers: getHeaders(),
+      timeout: Math.max(15000, getTimeout()),
+    });
+    const d = res.data || {};
+    const state = String(d?.instance?.state || d?.state || (d.base64 || d.code ? 'connecting' : 'unknown')).toLowerCase();
+    let qrBase64 = d.base64 || null;
+    if (qrBase64 && typeof qrBase64 === 'string' && !qrBase64.startsWith('data:image/')) {
+      qrBase64 = `data:image/png;base64,${qrBase64}`;
+    }
+    return {
+      ok: true,
+      instance,
+      state,
+      connected: state === 'open',
+      qrBase64,
+      code: d.code || null,
+      pairingCode: d.pairingCode || null,
+      count: d.count ?? null,
+    };
+  } catch (error) {
+    const msg = error.response ? `HTTP ${error.response.status}: ${JSON.stringify(error.response.data)}` : error.message;
+    logError(`connectInstance failed: ${msg}`);
+    return { ok: false, instance, error: msg };
+  }
+}
+
+async function restartInstance() {
+  const instance = getInstanceName();
+  const rootUrl = getRootUrl();
+  try {
+    const res = await axios.post(`${rootUrl}/instance/restart/${encodeURIComponent(instance)}`, {}, {
+      headers: getHeaders(),
+      timeout: Math.max(15000, getTimeout()),
+    });
+    const d = res.data || {};
+    const state = String(d?.instance?.state || d?.state || 'connecting').toLowerCase();
+    return { ok: true, instance, state, connected: state === 'open' };
+  } catch (error) {
+    const msg = error.response ? `HTTP ${error.response.status}: ${JSON.stringify(error.response.data)}` : error.message;
+    logError(`restartInstance failed: ${msg}`);
+    return { ok: false, instance, error: msg };
+  }
+}
+
+async function logoutInstance() {
+  const instance = getInstanceName();
+  const rootUrl = getRootUrl();
+  try {
+    await axios.delete(`${rootUrl}/instance/logout/${encodeURIComponent(instance)}`, {
+      headers: getHeaders(),
+      timeout: Math.max(15000, getTimeout()),
+    });
+    return { ok: true, instance };
+  } catch (error) {
+    const status = error.response?.status;
+    if (status === 400 || status === 404) {
+      return { ok: true, instance, alreadyDisconnected: true };
+    }
+    const msg = error.response ? `HTTP ${error.response.status}: ${JSON.stringify(error.response.data)}` : error.message;
+    logError(`logoutInstance failed: ${msg}`);
+    return { ok: false, instance, error: msg };
+  }
+}
+
+module.exports = {
+  sendText,
+  deleteMessageForEveryone,
+  sendMedia,
+  sendMediaBase64,
+  sendWhatsAppAudio,
+  sendTyping,
+  sendLocation,
+  recordBotSent,
+  isBotSentMessage,
+  fetchProfilePictureUrl,
+  getConnectionStatus,
+  connectInstance,
+  restartInstance,
+  logoutInstance,
+};
